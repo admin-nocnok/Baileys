@@ -1,6 +1,7 @@
 import { jest } from '@jest/globals'
 import P from 'pino'
 import {
+	checkKeyBundleDigest,
 	handleServerEncryptNotification,
 	type ServerEncryptNotificationContext
 } from '../../Utils/server-encrypt-notification'
@@ -67,7 +68,7 @@ describe('Server encrypt notification handling', () => {
 	it('checks the key bundle digest without uploading when the server has it', async () => {
 		mockQuery.mockResolvedValue({ tag: 'iq', attrs: { type: 'result' } })
 
-		const result = await handleServerEncryptNotification(createNode({ tag: 'digest', attrs: {} }), createContext())
+		const result = await checkKeyBundleDigest(createContext())
 
 		expect(result).toEqual({ action: 'digest_ok' })
 		expect(mockQuery).toHaveBeenCalledWith({
@@ -81,7 +82,7 @@ describe('Server encrypt notification handling', () => {
 	it('uploads pre-keys when the server has no key bundle (digest 404)', async () => {
 		mockQuery.mockRejectedValue(Object.assign(new Error('item-not-found'), { data: 404 }))
 
-		const result = await handleServerEncryptNotification(createNode({ tag: 'digest', attrs: {} }), createContext())
+		const result = await checkKeyBundleDigest(createContext())
 
 		expect(result).toEqual({ action: 'digest_missing_uploaded' })
 		expect(mockUploadPreKeys).toHaveBeenCalledTimes(1)
@@ -90,10 +91,30 @@ describe('Server encrypt notification handling', () => {
 	it('only logs other digest errors', async () => {
 		mockQuery.mockRejectedValue(Object.assign(new Error('service-unavailable'), { data: 503 }))
 
-		const result = await handleServerEncryptNotification(createNode({ tag: 'digest', attrs: {} }), createContext())
+		const result = await checkKeyBundleDigest(createContext())
 
 		expect(result).toEqual({ action: 'digest_failed', code: 503 })
 		expect(mockUploadPreKeys).not.toHaveBeenCalled()
+	})
+
+	it('acks a digest notification without waiting for the digest check', async () => {
+		mockQuery.mockReturnValue(new Promise(() => {}))
+
+		const result = await handleServerEncryptNotification(createNode({ tag: 'digest', attrs: {} }), createContext())
+
+		expect(result).toEqual({ action: 'digest_check_started' })
+		expect(mockQuery).toHaveBeenCalledTimes(1)
+	})
+
+	it('does not reject when the upload after a digest 404 fails', async () => {
+		mockQuery.mockRejectedValue(Object.assign(new Error('item-not-found'), { data: 404 }))
+		mockUploadPreKeys.mockRejectedValue(new Error('upload timed out'))
+
+		const result = await handleServerEncryptNotification(createNode({ tag: 'digest', attrs: {} }), createContext())
+		await new Promise(resolve => setImmediate(resolve))
+
+		expect(result).toEqual({ action: 'digest_check_started' })
+		expect(mockUploadPreKeys).toHaveBeenCalledTimes(1)
 	})
 
 	it('ignores the post-quantum pre-key count instead of crashing', async () => {

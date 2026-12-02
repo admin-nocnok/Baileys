@@ -5,11 +5,12 @@ import type { ILogger } from './logger'
 export type ServerEncryptNotificationResult =
 	| { action: 'in_flight' }
 	| { action: 'prekey_count'; count: number; uploaded: boolean }
-	| { action: 'digest_ok' }
-	| { action: 'digest_missing_uploaded' }
-	| { action: 'digest_failed'; code?: number }
+	| { action: 'digest_check_started' }
 	| { action: 'pq_count_ignored' }
 	| { action: 'unknown' }
+
+export type KeyBundleDigestResult =
+	{ action: 'digest_ok' } | { action: 'digest_missing_uploaded' } | { action: 'digest_failed'; code?: number }
 
 export type ServerEncryptNotificationContext = {
 	query: (node: BinaryNode) => Promise<unknown>
@@ -35,7 +36,7 @@ export async function handleServerEncryptNotification(
 	node: BinaryNode,
 	ctx: ServerEncryptNotificationContext
 ): Promise<ServerEncryptNotificationResult> {
-	const { query, uploadPreKeys, inFlightPreKeyLow, logger } = ctx
+	const { uploadPreKeys, inFlightPreKeyLow, logger } = ctx
 	const stanzaId = node.attrs.id
 	if (stanzaId && inFlightPreKeyLow.has(stanzaId)) {
 		return { action: 'in_flight' }
@@ -59,25 +60,11 @@ export async function handleServerEncryptNotification(
 	}
 
 	if (getBinaryNodeChild(node, 'digest')) {
-		try {
-			await query({
-				tag: 'iq',
-				attrs: { xmlns: 'encrypt', type: 'get', to: S_WHATSAPP_NET },
-				content: [{ tag: 'digest', attrs: {} }]
-			})
-			logger.debug('key bundle digest checked')
-			return { action: 'digest_ok' }
-		} catch (error) {
-			const code = Number((error as { data?: unknown })?.data)
-			if (code === 404) {
-				logger.info('server has no key bundle for us (digest 404), uploading pre-keys')
-				await uploadPreKeys()
-				return { action: 'digest_missing_uploaded' }
-			}
-
-			logger.warn({ error, code }, 'failed to check key bundle digest')
-			return { action: 'digest_failed', code: Number.isNaN(code) ? undefined : code }
-		}
+		// Off the notification mutex: the ack and the offline queue must not wait up to the query timeout.
+		void checkKeyBundleDigest(ctx).catch(error =>
+			logger.warn({ error }, 'failed to re-upload pre-keys after digest 404')
+		)
+		return { action: 'digest_check_started' }
 	}
 
 	if (getBinaryNodeChild(node, 'pq_count')) {
@@ -87,4 +74,30 @@ export async function handleServerEncryptNotification(
 
 	logger.info({ node }, 'unknown server encrypt notification')
 	return { action: 'unknown' }
+}
+
+/** The digest iq of a `<digest>` notification; on a 404 the server has no key bundle for us and the pre-keys go up again. */
+export async function checkKeyBundleDigest(
+	ctx: Pick<ServerEncryptNotificationContext, 'query' | 'uploadPreKeys' | 'logger'>
+): Promise<KeyBundleDigestResult> {
+	const { query, uploadPreKeys, logger } = ctx
+	try {
+		await query({
+			tag: 'iq',
+			attrs: { xmlns: 'encrypt', type: 'get', to: S_WHATSAPP_NET },
+			content: [{ tag: 'digest', attrs: {} }]
+		})
+		logger.debug('key bundle digest checked')
+		return { action: 'digest_ok' }
+	} catch (error) {
+		const code = Number((error as { data?: unknown })?.data)
+		if (code === 404) {
+			logger.info('server has no key bundle for us (digest 404), uploading pre-keys')
+			await uploadPreKeys()
+			return { action: 'digest_missing_uploaded' }
+		}
+
+		logger.warn({ error, code }, 'failed to check key bundle digest')
+		return { action: 'digest_failed', code: Number.isNaN(code) ? undefined : code }
+	}
 }
