@@ -270,7 +270,7 @@ describe('getUrlInfo request handling', () => {
 
 	it('sends a default user-agent on the direct path unless the caller sets one', async () => {
 		const seen: unknown[] = []
-		const spy = jest.spyOn(http, 'request').mockImplementation(((
+		jest.spyOn(http, 'request').mockImplementation(((
 			_url: unknown,
 			opts: { headers: Record<string, string> },
 			callback: (res: unknown) => void
@@ -288,9 +288,8 @@ describe('getUrlInfo request handling', () => {
 		}) as never)
 
 		await getUrlInfo(PUBLIC_PAGE)
-		await getUrlInfo(PUBLIC_PAGE, { thumbnailWidth: 192, fetchOpts: { headers: { 'user-agent': 'custom' } } as never })
+		await getUrlInfo(PUBLIC_PAGE, { thumbnailWidth: 192, fetchOpts: { headers: { 'User-Agent': 'custom' } } as never })
 		expect(seen).toEqual(['node', 'custom'])
-		spy.mockRestore()
 	})
 
 	it('decodes a gzip page on the direct path', async () => {
