@@ -306,6 +306,8 @@ const fetchPreviewResource = async (
 	credentialOrigin?: string
 ): Promise<PreviewResponse> => {
 	const headers = toHeaderRecord(fetchOpts.headers)
+	// fetch used to send `user-agent: node`; without any, Facebook and Instagram answer with an "update your browser" page
+	headers['user-agent'] ??= 'node'
 	const signal = fetchOpts.timeout ? AbortSignal.timeout(fetchOpts.timeout) : undefined
 	let current = new URL(url)
 	credentialOrigin ??= current.origin
