@@ -68,7 +68,7 @@ const decodeSentFrame = async (frame: Uint8Array) => {
 		}
 	}
 
-	throw new Error('unrecognised frame')
+	throw new Error('unrecognized frame')
 }
 
 const setup = async () => {
@@ -98,7 +98,7 @@ const setup = async () => {
 	}
 }
 
-/** handlers run asynchronously off the emitted event; offline nodes also wait for the queue */
+/** handlers run asynchronously off the emitted event */
 const settle = () => new Promise(resolve => setTimeout(resolve, 50))
 
 // The fork acks <status> itself and never decodes it: the bridge does not use statuses.
@@ -109,27 +109,30 @@ describe('<status> stanza', () => {
 		['offline', { id: 'STATUS_OFFLINE', offline: '1' }, [plaintext('offline status')]],
 		['empty', { id: 'STATUS_EMPTY', t: '1700000000' }, []]
 	] as [string, Record<string, string>, BinaryNode[]][])(
-		'answers a %s status with exactly one clean ack and emits nothing',
+		'%s status: exactly one clean ack and nothing emitted',
 		async (_name, attrs, content) => {
 			const { ws, sent, upserts, teardown } = await setup()
 
-			ws.emit('CB:status', statusStanza(attrs, content))
-			await settle()
+			try {
+				ws.emit('CB:status', statusStanza(attrs, content))
+				await settle()
 
-			expect((await sent()).filter(node => node.attrs.id === attrs.id)).toEqual([
-				expect.objectContaining({
-					tag: 'ack',
-					attrs: {
-						id: attrs.id,
-						class: 'status',
-						to: 'status@broadcast',
-						participant: STATUS_AUTHOR,
-						type: 'text'
-					}
-				})
-			])
-			expect(upserts()).toEqual([])
-			await teardown()
+				expect((await sent()).filter(node => node.attrs.id === attrs.id)).toEqual([
+					expect.objectContaining({
+						tag: 'ack',
+						attrs: {
+							id: attrs.id,
+							class: 'status',
+							to: 'status@broadcast',
+							participant: STATUS_AUTHOR,
+							type: 'text'
+						}
+					})
+				])
+				expect(upserts()).toEqual([])
+			} finally {
+				await teardown()
+			}
 		}
 	)
 })
