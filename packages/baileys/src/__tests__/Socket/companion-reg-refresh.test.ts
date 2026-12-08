@@ -1,188 +1,169 @@
 import { jest } from '@jest/globals'
-import { EventEmitter } from 'events'
-import P from 'pino'
-import type { AuthenticationCreds } from '../../Types'
+import { AbstractSocketClient } from '../../Socket/Client/types'
 import type { BinaryNode } from '../../WABinary'
+import { decodeBinaryNode } from '../../WABinary'
 
-/**
- * The socket only reaches the network through the `ws` package, so faking that
- * one module is enough to hold a connection open. Everything the stanza is
- * routed through - the real WebSocketClient and the `CB:*` fan-out its
- * listeners are keyed on - stays in play.
- */
-class FakeWebSocket extends EventEmitter {
-	static readonly CONNECTING = 0
-	static readonly OPEN = 1
-	static readonly CLOSING = 2
-	static readonly CLOSED = 3
+/** every node the socket sent, decoded */
+const sent: BinaryNode[] = []
 
-	readyState: number = FakeWebSocket.OPEN
-
+class FakeSocketClient extends AbstractSocketClient {
+	get isOpen() {
+		return true
+	}
+	get isClosed() {
+		return false
+	}
+	get isClosing() {
+		return false
+	}
+	get isConnecting() {
+		return false
+	}
+	connect() {}
+	close() {}
 	send(data: Uint8Array | string, cb?: (err?: Error) => void) {
 		cb?.()
-	}
+		if (typeof data !== 'string') {
+			void decodeBinaryNode(Buffer.from(data))
+				.then(node => {
+					sent.push(node)
+				})
+				.catch(() => {})
+		}
 
-	close() {
-		this.readyState = FakeWebSocket.CLOSED
-		this.emit('close')
+		return true
 	}
 }
 
-jest.unstable_mockModule('ws', () => ({ __esModule: true, default: FakeWebSocket }))
+let nextFrames: BinaryNode[] = []
 
-// Imported after the mock is registered: mock factories are not hoisted in ESM.
-const { DEF_CALLBACK_PREFIX, DEFAULT_CONNECTION_CONFIG } = await import('../../Defaults')
+jest.unstable_mockModule('../../Utils/noise-handler', () => ({
+	verifyNoiseCertificateChain: () => {},
+	makeNoiseHandler: () => ({
+		encodeFrame: (data: Uint8Array) => data,
+		encrypt: (data: Uint8Array) => data,
+		processHandshake: async () => new Uint8Array(),
+		finishInit: async () => {},
+		decodeFrame: async (_data: Uint8Array, onFrame: (frame: BinaryNode) => void) => {
+			const frames = nextFrames
+			nextFrames = []
+			for (const frame of frames) {
+				onFrame(frame)
+			}
+		}
+	})
+}))
+
+jest.unstable_mockModule('../../Socket/Client/index', () => ({
+	AbstractSocketClient,
+	WebSocketClient: FakeSocketClient
+}))
+
+const { DEFAULT_CONNECTION_CONFIG } = await import('../../Defaults')
 const { default: makeWASocket } = await import('../../Socket')
 const { makeSession } = await import('../TestUtils/session')
 
-const logger = P({ level: 'silent' })
+const settle = (ms = 100) => new Promise(resolve => setTimeout(resolve, ms))
 
-const REFS = ['ref-1', 'ref-2']
+const setup = async () => {
+	const { state, clear } = await makeSession()
+	const sock = makeWASocket({ ...DEFAULT_CONNECTION_CONFIG, auth: state, markOnlineOnConnect: false })
+	const qrs: string[] = []
+	sock.ev.on('connection.update', ({ qr }) => {
+		if (qr) qrs.push(qr)
+	})
+	const advSecretUpdates: string[] = []
+	sock.ev.on('creds.update', ({ advSecretKey }) => {
+		if (advSecretKey) advSecretUpdates.push(advSecretKey)
+	})
+	const deliver = (node: BinaryNode) => {
+		nextFrames = [node]
+		sock.ws.emit('message', Buffer.alloc(0))
+	}
 
-const pairDeviceIq = (): BinaryNode => ({
+	return {
+		creds: state.creds,
+		qrs,
+		advSecretUpdates,
+		receive: async (node: BinaryNode) => {
+			deliver(node)
+			await settle()
+		},
+		teardown: async () => {
+			sent.length = 0
+			await sock.end(undefined)
+			await clear()
+		}
+	}
+}
+
+const pairDevice = (): BinaryNode => ({
 	tag: 'iq',
-	attrs: { from: 's.whatsapp.net', type: 'set', id: 'pair-device-1' },
+	attrs: { id: 'pair-1', from: 's.whatsapp.net', type: 'set' },
 	content: [
 		{
 			tag: 'pair-device',
 			attrs: {},
-			content: REFS.map(ref => ({ tag: 'ref', attrs: {}, content: Buffer.from(ref, 'utf-8') }))
+			content: ['ref-1', 'ref-2', 'ref-3'].map(ref => ({ tag: 'ref', attrs: {}, content: Buffer.from(ref) }))
 		}
 	]
 })
 
-const refreshNotification = (childTag?: string): BinaryNode => ({
+const regRefresh = (child: string): BinaryNode => ({
 	tag: 'notification',
-	attrs: { from: 's.whatsapp.net', id: 'notification-1', type: 'companion_reg_refresh' },
-	content: childTag ? [{ tag: childTag, attrs: {} }] : []
+	attrs: { id: 'refresh-1', from: 's.whatsapp.net', type: 'companion_reg_refresh', t: '1700000000' },
+	content: [{ tag: child, attrs: {} }]
 })
 
-/**
- * Mirrors the `CB:*` fan-out `onMessageReceived` performs, so a stanza reaches
- * the handlers it would reach on a live connection - including the generic
- * `CB:notification` one that acks it. Raw frames cannot be fed in instead: the
- * noise transport only decodes them into binary nodes once a handshake has run.
- */
-const deliver = (ws: EventEmitter, node: BinaryNode) => {
-	const childTag = Array.isArray(node.content) ? node.content[0]?.tag : ''
-
-	for (const [attr, value] of Object.entries(node.attrs)) {
-		ws.emit(`${DEF_CALLBACK_PREFIX}${node.tag},${attr}:${value},${childTag}`, node)
-		ws.emit(`${DEF_CALLBACK_PREFIX}${node.tag},${attr}:${value}`, node)
-		ws.emit(`${DEF_CALLBACK_PREFIX}${node.tag},${attr}`, node)
-	}
-
-	ws.emit(`${DEF_CALLBACK_PREFIX}${node.tag},,${childTag}`, node)
-	ws.emit(`${DEF_CALLBACK_PREFIX}${node.tag}`, node)
+/** ref and adv secret advertised by a pairing QR */
+const parseQR = (qr: string) => {
+	const [ref, , , adv] = qr.split('#')[1]!.split(',')
+	return { ref, adv }
 }
 
-/** ref, noise key, identity key, adv secret, platform id - what the QR advertises */
-const qrFields = (qr: string) => qr.split('#')[1]!.split(',')
-
-const cleanups: Array<() => Promise<void>> = []
-
-const bootUnpairedSocket = async () => {
-	const { state, clear } = await makeSession()
-	// no creds.me: an unpaired companion, the only state the server sends this
-	// notification in
-	const sock = makeWASocket({ ...DEFAULT_CONNECTION_CONFIG, auth: state, logger })
-
-	// registered up front so a failing expectation still shuts the socket down:
-	// its QR timer would otherwise outlive the test
-	cleanups.push(async () => {
-		try {
-			await sock.end(new Error('test finished'))
-		} finally {
-			await clear()
-		}
-	})
-
-	const qrs: string[] = []
-	const credsUpdates: Partial<AuthenticationCreds>[] = []
-	sock.ev.on('connection.update', ({ qr }) => {
-		if (qr) {
-			qrs.push(qr)
-		}
-	})
-	sock.ev.on('creds.update', update => {
-		credsUpdates.push(update)
-	})
-
-	const waitForQR = () =>
-		new Promise<string>(resolve => {
-			const listener = ({ qr }: { qr?: string }) => {
-				if (qr) {
-					sock.ev.off('connection.update', listener)
-					resolve(qr)
-				}
-			}
-
-			sock.ev.on('connection.update', listener)
-		})
-	const waitForCredsUpdate = () =>
-		new Promise<Partial<AuthenticationCreds>>(resolve => {
-			const listener = (update: Partial<AuthenticationCreds>) => {
-				sock.ev.off('creds.update', listener)
-				resolve(update)
-			}
-
-			sock.ev.on('creds.update', listener)
-		})
-
-	return { sock, creds: state.creds, qrs, credsUpdates, waitForQR, waitForCredsUpdate }
-}
-
-describe('CB:notification,type:companion_reg_refresh', () => {
-	afterEach(async () => {
-		for (const cleanup of cleanups.splice(0)) {
-			await cleanup()
-		}
-	})
-
+describe('companion_reg_refresh before pairing', () => {
 	it.each(['companion_reg_refresh', 'pair-device-rotate-qr'])(
-		'rotates the adv secret and re-renders the QR on screen for a <%s> child',
-		async childTag => {
-			const { sock, creds, qrs, credsUpdates, waitForQR, waitForCredsUpdate } = await bootUnpairedSocket()
+		'rotates the adv secret and re-renders the QR on screen (%s)',
+		async child => {
+			const { creds, qrs, advSecretUpdates, receive, teardown } = await setup()
+			try {
+				await receive(pairDevice())
+				expect(qrs).toHaveLength(1)
+				const before = parseQR(qrs[0]!)
+				expect(before).toEqual({ ref: 'ref-1', adv: creds.advSecretKey })
+				const oldSecret = creds.advSecretKey
 
-			const firstQR = waitForQR()
-			deliver(sock.ws, pairDeviceIq())
-			await firstQR
-			expect(qrs).toHaveLength(1)
+				await receive(regRefresh(child))
 
-			const retiredSecret = creds.advSecretKey
-			const refreshedQR = waitForQR()
-			const credsUpdate = waitForCredsUpdate()
-			deliver(sock.ws, refreshNotification(childTag))
-			await Promise.all([refreshedQR, credsUpdate])
-
-			// rotated, and handed to the auth store
-			expect(creds.advSecretKey).not.toBe(retiredSecret)
-			expect(Buffer.from(creds.advSecretKey, 'base64')).toHaveLength(32)
-			expect(credsUpdates).toContainEqual({ advSecretKey: creds.advSecretKey })
-
-			// re-rendered: same ref, new secret. A fresh ref would spend one of the
-			// pool the server allotted, for a ref that has not expired.
-			expect(qrs).toHaveLength(2)
-			const [before, after] = qrs.map(qrFields)
-			expect(after![0]).toBe(before![0])
-			expect(after![0]).toBe(REFS[0])
-			expect(after![3]).toBe(creds.advSecretKey)
-			expect(after![3]).not.toBe(before![3])
+				expect(creds.advSecretKey).not.toBe(oldSecret)
+				expect(Buffer.from(creds.advSecretKey, 'base64')).toHaveLength(32)
+				expect(qrs).toHaveLength(2)
+				// same ref (the refresh does not spend one), new secret
+				expect(parseQR(qrs[1]!)).toEqual({ ref: 'ref-1', adv: creds.advSecretKey })
+				// apps persist creds from creds.update, so the new secret must reach it
+				expect(advSecretUpdates).toEqual([parseQR(qrs[1]!).adv])
+				expect(sent).toContainEqual(
+					expect.objectContaining({
+						tag: 'ack',
+						attrs: expect.objectContaining({ id: 'refresh-1', class: 'notification', type: 'companion_reg_refresh' })
+					})
+				)
+			} finally {
+				await teardown()
+			}
 		}
 	)
 
-	it('ignores a notification carrying neither expected child', async () => {
-		const { sock, creds, qrs, credsUpdates, waitForQR } = await bootUnpairedSocket()
-
-		const firstQR = waitForQR()
-		deliver(sock.ws, pairDeviceIq())
-		await firstQR
-
-		const secretOnScreen = creds.advSecretKey
-		deliver(sock.ws, refreshNotification())
-
-		expect(creds.advSecretKey).toBe(secretOnScreen)
-		expect(credsUpdates.some(update => 'advSecretKey' in update)).toBe(false)
-		expect(qrs).toHaveLength(1)
+	it('ignores a refresh without an expected child', async () => {
+		const { creds, qrs, receive, teardown } = await setup()
+		try {
+			await receive(pairDevice())
+			const oldSecret = creds.advSecretKey
+			await receive(regRefresh('something-else'))
+			expect(creds.advSecretKey).toBe(oldSecret)
+			expect(qrs).toHaveLength(1)
+		} finally {
+			await teardown()
+		}
 	})
 })

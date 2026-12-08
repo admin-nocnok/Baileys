@@ -51,9 +51,7 @@ export function buildAckStanza(node: BinaryNode, errorCode?: number, meId?: stri
 	// change stands on addressing consistency alone.
 	if (tag === 'message' && meId) {
 		const sender = attrs.participant || attrs.from
-		const isLidAddressed = attrs.addressing_mode
-			? attrs.addressing_mode === 'lid'
-			: Boolean(sender?.endsWith('lid'))
+		const isLidAddressed = attrs.addressing_mode ? attrs.addressing_mode === 'lid' : Boolean(sender?.endsWith('lid'))
 		stanza.attrs.from = isLidAddressed && meLid ? meLid : meId
 	}
 

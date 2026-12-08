@@ -207,9 +207,14 @@ export function makeCacheableSignalKeyStore(
 	}
 }
 
-// One storage for the whole process, keyed by key store: on Node <= 22 every enabled AsyncLocalStorage runs on
-// every promise (lib/async_hooks.js storageHook.init), so one per socket made each await cost O(sockets ever opened).
-const txStorage = new AsyncLocalStorage<Map<object, TransactionContext>>()
+/**
+ * A single AsyncLocalStorage shared by all stores, holding each store's transaction
+ * context keyed by store. On Node versions where AsyncLocalStorage is built on
+ * async_hooks, an instance that has run once stays registered for the life of
+ * the process, so creating one per socket made every later async operation
+ * pay for every socket ever created.
+ */
+const sharedTxStorage = new AsyncLocalStorage<Map<object, TransactionContext>>()
 
 /**
  * Adds DB-like transaction capability to the SignalKeyStore
@@ -226,8 +231,16 @@ export const addTransactionCapability = (
 	logger: ILogger,
 	{ maxCommitRetries, delayBetweenTriesMs }: TransactionCapabilityOptions
 ): SignalKeyStoreWithRecordTransaction => {
+	// key into the shared transaction storage; contexts of other stores stay invisible here
 	const owner = {}
-	const currentTx = () => txStorage.getStore()?.get(owner)
+	const txStorage = {
+		getStore: () => sharedTxStorage.getStore()?.get(owner),
+		run: <T>(ctx: TransactionContext, work: () => Promise<T>) => {
+			const contexts = new Map(sharedTxStorage.getStore())
+			contexts.set(owner, ctx)
+			return sharedTxStorage.run(contexts, work)
+		}
+	}
 	const locks = makeLockManager()
 	const preKeyManager = new PreKeyManager(state, logger)
 
@@ -235,7 +248,7 @@ export const addTransactionCapability = (
 	 * Check if currently in a transaction
 	 */
 	function isInTransaction(): boolean {
-		return !!currentTx()
+		return !!txStorage.getStore()
 	}
 
 	/**
@@ -269,7 +282,7 @@ export const addTransactionCapability = (
 
 	return {
 		get: async (type, ids) => {
-			const ctx = currentTx()
+			const ctx = txStorage.getStore()
 
 			if (!ctx) {
 				// No transaction - direct read without exclusive lock for concurrency
@@ -306,7 +319,7 @@ export const addTransactionCapability = (
 		},
 
 		set: async data => {
-			const ctx = currentTx()
+			const ctx = txStorage.getStore()
 
 			if (!ctx) {
 				// No transaction — hold per-record locks across pre-key
@@ -397,7 +410,7 @@ export const addTransactionCapability = (
 
 		transaction: async (work, key) => {
 			const lockKey = lockKeyForRef(LEGACY_NAMESPACE, key)
-			const existing = currentTx()
+			const existing = txStorage.getStore()
 
 			// Re-entry on a lock the outer scope already holds: bypass to avoid
 			// self-deadlock. Different keys, however, must acquire their own lock
@@ -431,7 +444,7 @@ export const addTransactionCapability = (
 				logger.trace('entering transaction')
 
 				try {
-					const result = await txStorage.run(new Map(txStorage.getStore()).set(owner, ctx), work)
+					const result = await txStorage.run(ctx, work)
 					ctx.sealed = true
 					await commitWithRetry(ctx.mutations)
 					logger.trace({ dbQueries: ctx.dbQueries }, 'transaction completed')
@@ -445,7 +458,7 @@ export const addTransactionCapability = (
 		},
 
 		transactWith: async <T>(scope: TransactionScope, work: () => Promise<T>): Promise<T> => {
-			const existing = currentTx()
+			const existing = txStorage.getStore()
 
 			// Determine which records still need a lock — outer scope may already
 			// hold some of them, in which case re-acquisition would self-deadlock.
@@ -476,7 +489,7 @@ export const addTransactionCapability = (
 				logger.trace({ records: scope.records.length }, 'entering transactWith')
 
 				try {
-					const result = await txStorage.run(new Map(txStorage.getStore()).set(owner, ctx), work)
+					const result = await txStorage.run(ctx, work)
 					ctx.sealed = true
 					await commitWithRetry(ctx.mutations)
 					logger.trace({ dbQueries: ctx.dbQueries }, 'transactWith completed')

@@ -31,6 +31,7 @@ type StoreBuckets = { [T in keyof SignalDataTypeMap]: { [id: string]: SignalData
 
 const emptyBuckets = (): StoreBuckets => ({
 	'pre-key': {},
+	'message-secret': {},
 	session: {},
 	'sender-key': {},
 	'sender-key-memory': {},

@@ -10,7 +10,9 @@ export type ServerEncryptNotificationResult =
 	| { action: 'unknown' }
 
 export type KeyBundleDigestResult =
-	{ action: 'digest_ok' } | { action: 'digest_missing_uploaded' } | { action: 'digest_failed'; code?: number }
+	| { action: 'digest_ok' }
+	| { action: 'digest_missing_uploaded' }
+	| { action: 'digest_failed'; code?: number }
 
 export type ServerEncryptNotificationContext = {
 	query: (node: BinaryNode) => Promise<unknown>
