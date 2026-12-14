@@ -105,6 +105,7 @@ const { AssociationType } = proto.MessageAssociation
 
 const NEWSLETTER_MEDIA_TYPES = new Set([
 	'audio',
+	'collection',
 	'document',
 	'gif',
 	'image',
@@ -823,7 +824,9 @@ export const makeMessagesSocket = (
 		recipientJids: string[],
 		message: proto.IMessage,
 		extraAttrs?: BinaryNode['attrs'],
-		dsmMessage?: proto.IMessage
+		dsmMessage?: proto.IMessage,
+		/** Return no nodes instead of throwing when none of the recipients can be encrypted for */
+		optional = false
 	) => {
 		if (!recipientJids.length) {
 			return { nodes: [] as BinaryNode[], shouldIncludeDeviceIdentity: false }
@@ -900,7 +903,7 @@ export const makeMessagesSocket = (
 
 		const nodes = (await Promise.all(encryptionPromises)).filter(node => node !== null) as BinaryNode[]
 
-		if (recipientJids.length > 0 && nodes.length === 0) {
+		if (nodes.length === 0 && !optional) {
 			// All recipients failed — attach the per-recipient causes via
 			// `data` so the caller's log shows which underlying errors
 			// (key-store failure, session corruption, etc.) caused the
@@ -1273,7 +1276,8 @@ export const makeMessagesSocket = (
 
 					const sessionError = await assertSessionsForSend([...meRecipients, ...otherRecipients])
 					const [meResult, otherResult] = await Promise.all([
-						createParticipantNodes(meRecipients, meMsg, extraAttrs),
+						// our other devices only get a copy, unless they are the destination
+						createParticipantNodes(meRecipients, meMsg, extraAttrs, undefined, !!otherRecipients.length),
 						createParticipantNodes(otherRecipients, message, extraAttrs)
 					]).catch((err: unknown) => {
 						throw sessionError ?? err
@@ -1466,8 +1470,9 @@ export const makeMessagesSocket = (
 					{ nodes: meNodes, shouldIncludeDeviceIdentity: s1 },
 					{ nodes: otherNodes, shouldIncludeDeviceIdentity: s2 }
 				] = await Promise.all([
-					// For own devices: use DSM if available (1:1 chats only)
-					createParticipantNodes(meRecipients, meMsg || message, extraAttrs),
+					// For own devices: use DSM if available (1:1 chats only).
+					// They only get a copy, unless they are the destination.
+					createParticipantNodes(meRecipients, meMsg || message, extraAttrs, undefined, !!otherRecipients.length),
 					createParticipantNodes(otherRecipients, message, extraAttrs, meMsg)
 				]).catch((err: unknown) => {
 					throw sessionError ?? err
@@ -1880,7 +1885,9 @@ export const makeMessagesSocket = (
 	}
 
 	const getMediaType = (message: proto.IMessage) => {
-		if (message.imageMessage) {
+		if (message.albumMessage) {
+			return 'collection'
+		} else if (message.imageMessage) {
 			return 'image'
 		} else if (message.videoMessage) {
 			return message.videoMessage.gifPlayback ? 'gif' : 'video'
