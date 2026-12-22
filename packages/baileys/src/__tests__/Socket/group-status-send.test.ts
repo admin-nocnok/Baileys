@@ -2,6 +2,7 @@ import { jest } from '@jest/globals'
 import { EventEmitter } from 'node:events'
 import P from 'pino'
 import { proto } from '../../../WAProto/index.js'
+import { makeEventBuffer } from '../../Utils/event-buffer'
 import { unpadRandomMax16 } from '../../Utils/generics'
 import { type BinaryNode, getBinaryNodeChild, getBinaryNodeChildBuffer, getBinaryNodeChildren } from '../../WABinary'
 
@@ -34,8 +35,12 @@ jest.unstable_mockModule('../../Socket/newsletter', () => ({
 			encryptGroupMessage: async ({ data }: { data: Uint8Array }) => ({ ciphertext: data })
 		},
 		serverProps: {},
-		ev: new EventEmitter(),
+		ev: makeEventBuffer(P({ level: 'silent' })),
 		ws: new EventEmitter(),
+		messageMutex: { mutex: async <T>(_: string, fn: () => Promise<T>) => fn() },
+		upsertMessage: jest.fn(),
+		learnUsernames: jest.fn(),
+		onUnexpectedError: jest.fn(),
 		registerSocketEndHandler,
 		registerConnectionEndHandler,
 		sendNode,
@@ -63,7 +68,7 @@ describe('sending group statuses', () => {
 			logger: P({ level: 'silent' })
 		})
 		for (const user of ['11111', '55555']) {
-			await sock.userDevicesCache.set(user, [])
+			await sock.userDevicesCache.set(`${user}@s.whatsapp.net`, [])
 		}
 	})
 
@@ -103,7 +108,10 @@ describe('sending group statuses', () => {
 
 		expect(sent?.isGroupStatus).toBeUndefined()
 		const node = sentTo(group)[0]
-		expect(getBinaryNodeChild(node, 'meta')?.attrs).toEqual({ is_group_status: 'true' })
+		expect(getBinaryNodeChild(node, 'meta')?.attrs).toEqual({
+			is_group_status: 'true',
+			content_type: 'add_on'
+		})
 		const payload = decodeGroupPayload(node)
 		expect(payload.groupStatusMessageV2).toBeNull()
 		expect(payload.reactionMessage?.key?.id).toBe('STATUS_1')
@@ -185,6 +193,34 @@ describe('sending group statuses', () => {
 		await expect(
 			sock.sendMessage('status@broadcast', { text: 'too many' }, { statusJidList: [viewer], statusMentions: targets })
 		).rejects.toMatchObject({ output: { statusCode: 400 } })
+	})
+
+	it('sets mediatype on <enc type="skmsg"> for media group status posts', async () => {
+		const mediaPost: proto.IMessage = {
+			groupStatusMessageV2: {
+				message: {
+					imageMessage: {
+						url: 'https://mmg.whatsapp.net/img',
+						mimetype: 'image/jpeg',
+						mediaKey: Buffer.alloc(32, 1),
+						fileSha256: Buffer.alloc(32, 2),
+						fileEncSha256: Buffer.alloc(32, 3),
+						directPath: '/v/t62.7118-24/456'
+					}
+				}
+			}
+		}
+
+		await sock.relayMessage(group, mediaPost, { messageId: 'GS_MEDIA_1', groupStatus: true })
+
+		const node = sentTo(group)[0]
+		expect(node?.attrs).toMatchObject({ to: group, type: 'media' })
+		expect(getBinaryNodeChild(node, 'enc')?.attrs).toEqual({
+			v: '2',
+			type: 'skmsg',
+			mediatype: 'image'
+		})
+		expect(getBinaryNodeChild(node, 'meta')?.attrs).toEqual({ is_group_status: 'true' })
 	})
 
 	it('rejects status mentions outside status@broadcast', async () => {

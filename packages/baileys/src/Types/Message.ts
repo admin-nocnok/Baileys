@@ -12,15 +12,15 @@ import type {
 	TemplateOptions
 } from './Interactive'
 import type { WAMessageAssociationType } from './MessageAssociation'
-import type { CacheStore } from './Socket'
+import type { CacheStore, HttpRequestOptions } from './Socket'
 
 // export the WAMessage Prototypes
 export { proto as WAProto }
 export type { WAMessageAssociationType } from './MessageAssociation'
 /**
  * `Message.PollAddOptionMessage` (Message field 121 in WhatsApp Web): an option added to a
- * poll after it was created. protococktail does not ship it yet, so Baileys codes it by hand
- * where it reads one (group history bundles).
+ * poll after it was created, carried on `messages.update` (`update.pollAddOption`) and on
+ * group history imports.
  */
 export type PollAddOptionMessage = {
 	pollCreationMessageKey?: proto.IMessageKey
@@ -42,7 +42,7 @@ export type WAMessage = proto.IWebMessageInfo & {
 	 * `isGroupStatusMessage` also checks the `groupStatusMessageV2` wrapper.
 	 */
 	isGroupStatus?: boolean
-	/** the added poll option of a poll add-option message imported from a group history bundle */
+	/** an option added to a poll (emitted on `messages.update`, or imported from a group history bundle) */
 	pollAddOption?: PollAddOptionMessage
 }
 export type WAMessageContent = proto.IMessage
@@ -105,6 +105,7 @@ export type MessageWithContextInfo =
 	| 'interactiveResponseMessage'
 	| 'pollCreationMessage'
 	| 'requestPhoneNumberMessage'
+	| 'requestLocationMessage'
 	| 'messageHistoryBundle'
 	| 'eventMessage'
 	| 'newsletterAdminInviteMessage'
@@ -113,7 +114,13 @@ export type MessageWithContextInfo =
 	| 'pollResultSnapshotMessage'
 	| 'messageHistoryNotice'
 
-export type DownloadableMessage = { mediaKey?: Uint8Array | null; directPath?: string | null; url?: string | null }
+export type DownloadableMessage = {
+	mediaKey?: Uint8Array | null
+	directPath?: string | null
+	url?: string | null
+	/** checked after downloading unencrypted channel media */
+	fileSha256?: Uint8Array | null
+}
 
 export type MessageReceiptType =
 	| 'read'
@@ -180,6 +187,46 @@ export type PollMessageOptions = {
 	/** 32 byte message secret to encrypt poll selections */
 	messageSecret?: Uint8Array
 	toAnnouncementGroup?: boolean
+	/**
+	 * Let other participants add options to the poll after it is created.
+	 * Emits `pollCreationMessageV6` (unless `toAnnouncementGroup` is set).
+	 */
+	allowAddOption?: boolean
+	/**
+	 * Hide voter names from poll results.
+	 * Emits `pollCreationMessageV6` (unless `toAnnouncementGroup` is set).
+	 */
+	hideParticipantName?: boolean
+}
+
+export type PollAddOptionOptions = {
+	/** Key of the poll creation message the option is added to */
+	key: WAMessageKey
+	optionName: string
+	/** 32 byte poll message secret; looked up from the stored poll when omitted */
+	messageSecret?: Uint8Array
+}
+
+export type PollVoteOptions = {
+	/** Key of the poll creation message */
+	key: WAMessageKey
+	/**
+	 * Names of the chosen options, exactly as in the poll. This replaces your earlier vote; an empty
+	 * array removes it. Image poll options go by the `optionHash` bytes from the poll instead.
+	 */
+	selectedOptions: (string | Uint8Array)[]
+	/** 32 byte poll message secret; looked up from the stored poll when omitted */
+	messageSecret?: Uint8Array
+}
+
+export type EventResponseOptions = {
+	/** Key of the event message */
+	key: WAMessageKey
+	response: 'going' | 'notGoing' | 'maybe'
+	/** People you bring along, for events with `extraGuestsAllowed` */
+	extraGuestCount?: number
+	/** 32 byte event message secret; looked up from the stored event when omitted */
+	messageSecret?: Uint8Array
 }
 
 export type EventMessageOptions = {
@@ -192,7 +239,16 @@ export type EventMessageOptions = {
 	isCancelled?: boolean
 	isScheduleCall?: boolean
 	extraGuestsAllowed?: boolean
+	/** Remind guests this many seconds before the event starts */
+	reminderOffsetSec?: number
 	messageSecret?: Uint8Array<ArrayBufferLike>
+}
+
+export type EventEditOptions = EventMessageOptions & {
+	/** Key of the event message to edit or cancel */
+	key: WAMessageKey
+	/** Existing call join link to keep when `call` is not set */
+	joinLink?: string
 }
 
 export type AlbumMessageOptions = {
@@ -208,6 +264,11 @@ type SharePhoneNumber = {
 
 type RequestPhoneNumber = {
 	requestPhoneNumber: boolean
+}
+
+type RequestLocation = {
+	/** Ask the recipient to share their location */
+	requestLocation: boolean
 }
 
 type AssociableMessage = {
@@ -253,7 +314,14 @@ export type AnyMediaMessageContent = (
 			mimetype: string
 			fileName?: string
 			caption?: string
-	  } & Contextable)
+			/** display title of the document; defaults to `fileName` as WhatsApp Web does */
+			title?: string
+			/** JPEG thumbnail bytes or base64 string */
+			jpegThumbnail?: string | Uint8Array
+			/** number of pages (e.g. for PDF documents) */
+			pageCount?: number
+	  } & Mentionable &
+			Contextable)
 ) & { mimetype?: string } & Editable &
 	AssociableMessage & {
 		/** @deprecated Use `association: { type: 'MEDIA_ALBUM', parent: albumParentKey }` instead. */
@@ -356,6 +424,10 @@ export type GroupInviteInfo = {
 	text: string
 	jid: string
 	subject: string
+	/** JPEG thumbnail bytes or base64 string; when omitted, Baileys fetches the group's preview picture if available */
+	jpegThumbnail?: Buffer | Uint8Array | string
+	/** defaults to a regular group; pass `PARENT` for a community */
+	groupType?: proto.Message.GroupInviteMessage.GroupType
 }
 
 export type WASendableProduct = Omit<proto.Message.ProductMessage.IProductSnapshot, 'productImage'> & {
@@ -395,9 +467,10 @@ export type AnyRegularMessageContent = (
 			buttonReply: ButtonReplyInfo
 			type: 'template' | 'plain'
 	  }
-	| {
+	| ({
 			groupInvite: GroupInviteInfo
-	  }
+	  } & Contextable &
+			Mentionable)
 	| ButtonsMessageContent
 	| TemplateMessageContent
 	| ListMessageContent
@@ -425,6 +498,7 @@ export type AnyRegularMessageContent = (
 	  }
 	| SharePhoneNumber
 	| RequestPhoneNumber
+	| RequestLocation
 ) &
 	ViewOnce &
 	AssociableMessage
@@ -438,6 +512,30 @@ export type AnyMessageContent =
 	| {
 			/** Delete your message or anyone's message in a group (admin required) */
 			delete: WAMessageKey
+	  }
+	| {
+			/** Add an option to an existing poll */
+			addPollOption: PollAddOptionOptions
+	  }
+	| {
+			/** Vote in a poll, change your vote or remove it */
+			pollVote: PollVoteOptions
+	  }
+	| {
+			/** Answer an event invitation */
+			eventResponse: EventResponseOptions
+	  }
+	| {
+			/** Edit or cancel an event you created (pass `isCancelled: true` to cancel) */
+			eventEdit: EventEditOptions
+	  }
+	| {
+			/** Keep a message in a chat with disappearing messages */
+			keep: WAMessageKey
+	  }
+	| {
+			/** Undo `keep`, so the message disappears again */
+			unkeep: WAMessageKey
 	  }
 	| {
 			disappearingMessagesInChat: boolean | number
@@ -537,8 +635,8 @@ export type MiscMessageGenerationOptions = MinimalRelayOptions & {
 	mediaUploadTimeoutMs?: number
 	/** jid list of participants for status@broadcast */
 	statusJidList?: string[]
-	/** backgroundcolor for status */
-	backgroundColor?: string
+	/** background color for a text or voice note status: `#RRGGBB`, `#AARRGGBB` or a number (`0xAARRGGBB`) */
+	backgroundColor?: string | number
 	/** font type for status */
 	font?: number
 	/** if it is broadcast */
@@ -589,9 +687,9 @@ export type MediaGenerationOptions = {
 
 	mediaUploadTimeoutMs?: number
 
-	options?: RequestInit
+	options?: HttpRequestOptions
 
-	backgroundColor?: string
+	backgroundColor?: string | number
 
 	font?: number
 }

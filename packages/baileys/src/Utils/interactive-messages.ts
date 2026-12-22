@@ -17,7 +17,7 @@ import type {
 	WAMessage,
 	WAMessageContent
 } from '../Types'
-import type { BinaryNode } from '../WABinary'
+import { type BinaryNode, jidDecode } from '../WABinary'
 import type { ILogger } from './logger'
 
 /**
@@ -55,6 +55,9 @@ const BUTTON_NAME_TO_NATIVE_FLOW: { readonly [name: string]: string } = {
 
 /** The `<biz>` flow name that accepts any button set on the receiving side */
 const MIXED_NATIVE_FLOW = 'mixed'
+
+/** The flow of a copy button */
+const COPY_NATIVE_FLOW = 'cta_copy'
 
 const MAX_QUICK_REPLY_BUTTONS = 10
 const MAX_CTA_BUTTONS = 3
@@ -126,6 +129,11 @@ export const buildNativeFlowButton = (
 				name: 'send_location',
 				buttonParamsJson: JSON.stringify(button.text ? { display_text: button.text } : {})
 			}
+		default:
+			throw new Boom(
+				`Unknown native flow button type "${(button as { type: string }).type}"; use list for a menu, or pass { name, params } for another flow`,
+				{ statusCode: 400 }
+			)
 	}
 }
 
@@ -228,6 +236,36 @@ const buildInteractiveHeader = async (
 	return result
 }
 
+const mergeLimitedTimeOfferParams = (
+	lto: NonNullable<InteractiveMessageOptions['nativeFlow']>['limitedTimeOffer'],
+	existingParamsJson: string | undefined
+): string | undefined => {
+	if (!lto) {
+		return existingParamsJson
+	}
+
+	const expirationMs = lto.expirationTime instanceof Date ? lto.expirationTime.getTime() : lto.expirationTime
+	const offerPayload = {
+		text: lto.text,
+		url: lto.url ?? '',
+		...(lto.copyCode !== undefined ? { copy_code: lto.copyCode } : {}),
+		...(expirationMs !== undefined ? { expiration_time: expirationMs } : {})
+	}
+	let baseParams: Record<string, unknown> = {}
+	if (existingParamsJson) {
+		try {
+			const parsed = JSON.parse(existingParamsJson) as unknown
+			if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+				baseParams = parsed as Record<string, unknown>
+			}
+		} catch {
+			// ignore non-object caller JSON when attaching limited_time_offer
+		}
+	}
+
+	return JSON.stringify({ ...baseParams, limited_time_offer: offerPayload })
+}
+
 /** Builds an `interactiveMessage` the way WA Web expects to render it */
 export const buildInteractiveMessage = async (
 	options: InteractiveMessageOptions,
@@ -256,7 +294,10 @@ export const buildInteractiveMessage = async (
 		checkNativeFlowButtonGrouping(buttons, logger)
 		message.nativeFlowMessage = {
 			buttons,
-			messageParamsJson: options.nativeFlow.messageParamsJson,
+			messageParamsJson: mergeLimitedTimeOfferParams(
+				options.nativeFlow.limitedTimeOffer,
+				options.nativeFlow.messageParamsJson
+			),
 			// WA Web shows a placeholder unless messageVersion is set and <= 1
 			messageVersion: options.nativeFlow.messageVersion ?? 1
 		}
@@ -334,6 +375,389 @@ const buildHeaderMedia = async (
 	return undefined
 }
 
+/** Interactive messages whose caller opted out of automatic per-device `cta_copy` patching */
+const noHybridInteractivePatch = new WeakSet<proto.Message.IInteractiveMessage>()
+
+/** Whether an interactive native flow message carries a `cta_copy` button (carousels are excluded) */
+const hasCopyButton = (message: proto.Message.IInteractiveMessage | null | undefined): boolean =>
+	!!message?.nativeFlowMessage?.buttons?.some(button => button.name === COPY_NATIVE_FLOW)
+
+const hasHeaderMedia = (header: proto.Message.InteractiveMessage.IHeader | null | undefined): boolean =>
+	!!(header?.imageMessage || header?.videoMessage || header?.documentMessage || header?.locationMessage)
+
+const parseCopyButtonParams = (
+	paramsJson: string | null | undefined
+): { displayText?: string; copyCode: string } | undefined => {
+	try {
+		const parsed = JSON.parse(paramsJson ?? '') as { display_text?: unknown; copy_code?: unknown } | null
+		if (typeof parsed?.copy_code !== 'string' || !parsed.copy_code) {
+			return undefined
+		}
+
+		return {
+			displayText: typeof parsed.display_text === 'string' ? parsed.display_text : undefined,
+			copyCode: parsed.copy_code
+		}
+	} catch {
+		return undefined
+	}
+}
+
+/**
+ * Converts a text-only `interactiveMessage` carrying a `cta_copy` button into a `limited_time_offer`
+ * copy card on `messageParamsJson` (removing `cta_copy` from `buttons`).
+ *
+ * On Android (`2.26.48.75`), `LimitedTimeOfferView` renders a native inset copy card on text-only
+ * `interactiveMessage` without triggering the `cta_copy` 1:1 non-enterprise drop check, and tapping
+ * the card copies `copy_code` directly to the clipboard. Returns `undefined` when header media or
+ * custom `messageParamsJson` is already present, or when `copy_code` cannot be read.
+ */
+const toCopyOfferMessage = (
+	message: proto.Message.IInteractiveMessage
+): proto.Message.IInteractiveMessage | undefined => {
+	const { header, nativeFlowMessage } = message
+	const buttons = nativeFlowMessage?.buttons ?? []
+	if (hasHeaderMedia(header) || nativeFlowMessage?.messageParamsJson) {
+		return undefined
+	}
+
+	const copyIndex = buttons.findIndex(b => b.name === COPY_NATIVE_FLOW)
+	if (copyIndex === -1) {
+		return undefined
+	}
+
+	const parsed = parseCopyButtonParams(buttons[copyIndex]?.buttonParamsJson)
+	if (!parsed) {
+		return undefined
+	}
+
+	const title = header?.title || parsed.displayText || 'Copy code'
+	const remainingButtons = buttons.filter((_, idx) => idx !== copyIndex)
+	return {
+		...message,
+		...(header ? { header: { ...header, title: undefined } } : {}),
+		nativeFlowMessage: {
+			...nativeFlowMessage,
+			buttons: remainingButtons,
+			messageParamsJson: JSON.stringify({
+				limited_time_offer: {
+					text: title,
+					url: '',
+					copy_code: parsed.copyCode
+				}
+			})
+		}
+	}
+}
+
+/**
+ * Adapts a `cta_copy` interactive message for one recipient device in a 1:1 send or retry.
+ *
+ * Consumer Android (`CoreMessageStore/addmsg`, AB prop 38770) drops incoming 1:1 text-only `cta_copy`
+ * `interactiveMessage` payloads from non-enterprise senders, and iPhone hides unwrapped `cta_copy`
+ * `interactiveMessage` payloads altogether. WhatsApp Web, on the other hand, drops `<biz>` info when
+ * unwrapping `documentWithCaptionMessage` and does not render `limited_time_offer` cards in chat bubbles.
+ *
+ * Sending each device the form it renders resolves both sides under the same `<biz><native_flow v="9" name="mixed"/>`
+ * stanza (accepted for both normal and Business accounts):
+ * - Primary phones (`device === 0`): text-only `cta_copy` becomes a `limited_time_offer` copy card (zero media,
+ *   renders and copies natively on consumer Android, Business Android and iPhone); `cta_copy` with header media
+ *   wraps in `documentWithCaptionMessage`.
+ * - Linked devices (`device > 0`, e.g. WhatsApp Web): keep the unwrapped `interactiveMessage` with `cta_copy`.
+ * - Carousels, non-copy interactive messages, already-wrapped messages, and messages created with
+ *   `copyButtonFormat: 'interactive'` or `'offer'` are returned untouched.
+ */
+const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
+const containsWholeCode = (text: string, code: string) =>
+	new RegExp(`(?<![A-Za-z0-9_-])${escapeRegExp(code)}(?![A-Za-z0-9_-])`).test(text)
+
+const containsWholeUrl = (text: string, url: string) =>
+	new RegExp(`(?<![A-Za-z0-9_/:.?#&=%~+-])${escapeRegExp(url)}(?![A-Za-z0-9_/:.?#&=%~+-])`).test(text)
+
+const stripLimitedTimeOfferParams = (paramsJson: string): string | undefined => {
+	try {
+		const parsed = JSON.parse(paramsJson) as Record<string, unknown> | null
+		if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+			return undefined
+		}
+
+		const rest: Record<string, unknown> = {}
+		for (const [key, value] of Object.entries(parsed)) {
+			if (key !== 'limited_time_offer') {
+				rest[key] = value
+			}
+		}
+
+		return Object.keys(rest).length > 0 ? JSON.stringify(rest) : undefined
+	} catch {
+		return undefined
+	}
+}
+
+const buildWithoutOfferCard = (
+	message: proto.Message.IInteractiveMessage,
+	buttons: proto.Message.InteractiveMessage.NativeFlowMessage.INativeFlowButton[],
+	paramsJson: string,
+	bodyText?: string
+): proto.Message.IInteractiveMessage => {
+	const remainingParams = stripLimitedTimeOfferParams(paramsJson)
+	const nativeFlowMessage: proto.Message.InteractiveMessage.INativeFlowMessage = {
+		...message.nativeFlowMessage,
+		buttons
+	}
+	if (remainingParams !== undefined) {
+		nativeFlowMessage.messageParamsJson = remainingParams
+	} else {
+		delete nativeFlowMessage.messageParamsJson
+	}
+
+	return {
+		...message,
+		...(bodyText !== undefined ? { body: { ...message.body, text: bodyText } } : {}),
+		nativeFlowMessage
+	}
+}
+
+/**
+ * Adapts a `limited_time_offer` interactive message for linked devices (`device > 0`, e.g. WhatsApp Web),
+ * which do not render `limited_time_offer` cards in chat bubbles. When the linked-device copy carries a
+ * `cta_copy` button (either added here or already present), `limited_time_offer` is removed from
+ * `messageParamsJson` (preserving any other keys) so linked devices receive a clean `interactiveMessage`
+ * without mixing an offer card and `cta_copy`. Link-only offers and offers paired with `quick_reply`
+ * keep the offer card and fall back to `cta_url` or body text so no details are lost.
+ */
+const toLinkedDeviceOfferMessage = (
+	message: proto.Message.IInteractiveMessage
+): proto.Message.IInteractiveMessage | undefined => {
+	const paramsJson = message.nativeFlowMessage?.messageParamsJson
+	if (!paramsJson) {
+		return undefined
+	}
+
+	let offer: { text?: unknown; url?: unknown; copy_code?: unknown } | undefined
+	try {
+		const parsed = JSON.parse(paramsJson) as { limited_time_offer?: unknown } | null
+		if (parsed?.limited_time_offer && typeof parsed.limited_time_offer === 'object') {
+			offer = parsed.limited_time_offer as { text?: unknown; url?: unknown; copy_code?: unknown }
+		}
+	} catch {
+		return undefined
+	}
+
+	if (!offer) {
+		return undefined
+	}
+
+	const buttons = message.nativeFlowMessage?.buttons ?? []
+	const hasQuickReply = buttons.some(b => b.name === 'quick_reply')
+	const hasAnyCopyButton = buttons.some(b => b.name === COPY_NATIVE_FLOW)
+	const canAddCtaButton = buttons.length < MAX_CTA_BUTTONS && !hasQuickReply
+	const displayText = typeof offer.text === 'string' && offer.text ? offer.text : 'Copy code'
+	const copyCode = typeof offer.copy_code === 'string' && offer.copy_code ? offer.copy_code : undefined
+	const offerUrl = typeof offer.url === 'string' && offer.url ? offer.url : undefined
+
+	if (copyCode) {
+		const hasSameCopyCode = buttons.some(b => {
+			if (b.name !== COPY_NATIVE_FLOW || !b.buttonParamsJson) {
+				return false
+			}
+
+			try {
+				const parsed = JSON.parse(b.buttonParamsJson) as { copy_code?: unknown } | null
+				return parsed?.copy_code === copyCode
+			} catch {
+				return false
+			}
+		})
+		if (hasSameCopyCode) {
+			return buildWithoutOfferCard(message, buttons, paramsJson)
+		}
+
+		const buttonLabel = displayText.includes(copyCode) ? displayText : `${displayText}: ${copyCode}`
+		if (canAddCtaButton) {
+			return buildWithoutOfferCard(
+				message,
+				[
+					...buttons,
+					{
+						name: COPY_NATIVE_FLOW,
+						buttonParamsJson: JSON.stringify({ display_text: buttonLabel, copy_code: copyCode })
+					}
+				],
+				paramsJson
+			)
+		}
+
+		const existingBody = message.body?.text ?? ''
+		const nextBody = containsWholeCode(existingBody, copyCode)
+			? undefined
+			: existingBody
+				? `${existingBody}\n\n${buttonLabel}`
+				: buttonLabel
+
+		if (hasAnyCopyButton) {
+			return buildWithoutOfferCard(message, buttons, paramsJson, nextBody)
+		}
+
+		if (nextBody === undefined) {
+			return undefined
+		}
+
+		return {
+			...message,
+			body: {
+				...message.body,
+				text: nextBody
+			}
+		}
+	}
+
+	if (offerUrl) {
+		const hasSameUrl = buttons.some(b => {
+			if (b.name !== 'cta_url' || !b.buttonParamsJson) {
+				return false
+			}
+
+			try {
+				const parsed = JSON.parse(b.buttonParamsJson) as { url?: unknown } | null
+				return parsed?.url === offerUrl
+			} catch {
+				return false
+			}
+		})
+		if (hasSameUrl) {
+			return undefined
+		}
+
+		if (canAddCtaButton) {
+			return {
+				...message,
+				nativeFlowMessage: {
+					...message.nativeFlowMessage,
+					buttons: [
+						...buttons,
+						{
+							name: 'cta_url',
+							buttonParamsJson: JSON.stringify({ display_text: displayText, url: offerUrl, merchant_url: offerUrl })
+						}
+					]
+				}
+			}
+		}
+
+		const existingBody = message.body?.text ?? ''
+		if (containsWholeUrl(existingBody, offerUrl)) {
+			return undefined
+		}
+
+		const line = `${displayText}: ${offerUrl}`
+		return {
+			...message,
+			body: {
+				...message.body,
+				text: existingBody ? `${existingBody}\n\n${line}` : line
+			}
+		}
+	}
+
+	return undefined
+}
+
+export const patchInteractiveMessageForDevice = (message: proto.IMessage, recipientJid: string): proto.IMessage => {
+	if (message.deviceSentMessage?.message) {
+		const patchedInner = patchInteractiveMessageForDevice(message.deviceSentMessage.message, recipientJid)
+		if (patchedInner === message.deviceSentMessage.message) {
+			return message
+		}
+
+		return {
+			...message,
+			deviceSentMessage: {
+				...message.deviceSentMessage,
+				message: patchedInner
+			}
+		}
+	}
+
+	const interactive = message.interactiveMessage
+	if (!interactive || noHybridInteractivePatch.has(interactive)) {
+		return message
+	}
+
+	if ((jidDecode(recipientJid)?.device ?? 0) > 0) {
+		const forLinked = toLinkedDeviceOfferMessage(interactive)
+		return forLinked ? { ...message, interactiveMessage: forLinked } : message
+	}
+
+	if (!hasCopyButton(interactive)) {
+		return message
+	}
+
+	const asOffer = toCopyOfferMessage(interactive)
+	if (asOffer) {
+		return {
+			...message,
+			interactiveMessage: asOffer
+		}
+	}
+
+	const { messageContextInfo, ...inner } = message
+	return {
+		documentWithCaptionMessage: { message: inner },
+		...(messageContextInfo ? { messageContextInfo } : {})
+	}
+}
+
+/**
+ * Builds the message content for `interactive`.
+ *
+ * With the default `copyButtonFormat: 'auto'`, this returns `{ interactiveMessage }` and 1:1 sends apply
+ * {@link patchInteractiveMessageForDevice} per device. Explicit `'offer'`, `'wrapped'` and `'interactive'`
+ * modes send one uniform payload to every device instead.
+ */
+export const buildInteractiveContent = async (
+	options: InteractiveMessageOptions,
+	prepareMedia: InteractiveMediaPreparer,
+	logger?: ILogger
+): Promise<WAMessageContent> => {
+	const interactiveMessage = await buildInteractiveMessage(options, prepareMedia, logger)
+	const format = options.nativeFlow?.copyButtonFormat ?? 'auto'
+
+	if (options.nativeFlow && hasCopyButton(interactiveMessage)) {
+		if (format === 'interactive') {
+			noHybridInteractivePatch.add(interactiveMessage)
+			return { interactiveMessage }
+		}
+
+		if (format === 'offer') {
+			const asOffer = toCopyOfferMessage(interactiveMessage)
+			if (asOffer) {
+				noHybridInteractivePatch.add(asOffer)
+				return { interactiveMessage: asOffer }
+			}
+
+			logger?.warn(
+				'copyButtonFormat "offer" applies only to a text-only cta_copy message without custom messageParamsJson'
+			)
+			noHybridInteractivePatch.add(interactiveMessage)
+			return { interactiveMessage }
+		}
+
+		if (format === 'wrapped') {
+			if (!hasHeaderMedia(interactiveMessage.header)) {
+				logger?.warn(
+					'a wrapped text-only cta_copy message is hidden on consumer Android in 1:1 chats from non-enterprise accounts; add header media or use copyButtonFormat "auto" / "offer"'
+				)
+			}
+
+			return { documentWithCaptionMessage: { message: { interactiveMessage } } }
+		}
+	}
+
+	return { interactiveMessage }
+}
+
 /** Native flow button for a reply button: a quick reply, or the native flow the proto button names */
 const replyButtonToNativeFlow = (button: ReplyButton): NativeFlowButton => {
 	if ('text' in button && 'id' in button) {
@@ -347,11 +771,7 @@ const replyButtonToNativeFlow = (button: ReplyButton): NativeFlowButton => {
 	return { type: 'quick_reply', id: button.buttonId ?? '', text: button.buttonText?.displayText ?? '' }
 }
 
-/**
- * Reply buttons as an interactive message with native flow quick replies, the one form every
- * client renders. Baileys never sends a `buttonsMessage`: WA Web drops it and the phone apps
- * do not render it.
- */
+/** Reply buttons as an interactive message with native flow quick replies, the one form every client renders */
 export const replyButtonsToInteractive = (options: ReplyButtonsOptions): InteractiveMessageOptions => {
 	if (!options.buttons.length) {
 		throw new Boom('buttons must not be empty', { statusCode: 400 })
@@ -369,8 +789,8 @@ const BUTTONS_MESSAGE_RETIRED =
 	'buttonsMessage is no longer sent; use replyButtons or interactive (native flow) instead'
 
 /**
- * @deprecated Baileys no longer builds a `buttonsMessage`: WA Web drops it and the phone apps do not render it.
- * Always throws. Send `replyButtons`, which goes out as native flow quick replies ({@link replyButtonsToInteractive}).
+ * @deprecated Baileys no longer builds a raw `buttonsMessage` for reply buttons. Always throws.
+ * Send `replyButtons`, which goes out as native flow quick replies ({@link replyButtonsToInteractive}).
  */
 export const buildButtonsMessage: (
 	options: ReplyButtonsOptions,
@@ -380,7 +800,7 @@ export const buildButtonsMessage: (
 }
 
 /**
- * @deprecated Baileys no longer builds a `buttonsMessage`. Always throws. Send `replyButtons` instead.
+ * @deprecated Baileys no longer builds a raw `buttonsMessage`. Always throws. Send `replyButtons` instead.
  */
 export const buildReplyButtons: (buttons: ReplyButton[]) => proto.Message.ButtonsMessage.IButton[] = () => {
 	throw new Boom(BUTTONS_MESSAGE_RETIRED, { statusCode: 400 })
@@ -508,13 +928,15 @@ const unwrap = (content: WAMessageContent | null | undefined) => {
 }
 
 /**
- * The `<biz>` node WhatsApp requires next to an outgoing buttons, list or interactive message,
+ * The `<biz>` node WhatsApp requires next to an outgoing list or interactive message,
  * decided in one place for every send path. Each type gets the node WA Web reads on receive
  * (WAWebHandleMsgParser, WAWebHandleMsgValidate):
  *
- * - interactive message: `<biz><interactive type="native_flow" v="1"><native_flow name="…"/></interactive></biz>`,
- *   named by {@link getNativeFlowName}.
- * - list: `<biz><list type="single_select|product_list" v="2"/></biz>`. Receivers drop a list without it.
+ * - interactive message: `<biz><interactive type="native_flow" v="1"><native_flow v="9" name="mixed"/></interactive></biz>`,
+ *   named by {@link getNativeFlowName}. WA Web omits `v` on `<native_flow>`, but receivers show no buttons
+ *   without `v="9"`.
+ * - list: `<biz><list type="product_list" v="2"/></biz>`, for every list type. Receivers drop a list without the
+ *   node, and the server does not deliver one sent with `type="single_select"` (it can answer with error 405).
  *
  * Returns `undefined` for every other message, templates included: they render only with an `<hsm>`
  * node the server adds for Business API senders.
@@ -526,11 +948,7 @@ export const getBizNodeForMessage = (message: WAMessageContent | null | undefine
 	}
 
 	if (content.listMessage) {
-		const type =
-			content.listMessage.listType === proto.Message.ListMessage.ListType.PRODUCT_LIST
-				? 'product_list'
-				: 'single_select'
-		return { tag: 'biz', attrs: {}, content: [{ tag: 'list', attrs: { type, v: '2' } }] }
+		return { tag: 'biz', attrs: {}, content: [{ tag: 'list', attrs: { type: 'product_list', v: '2' } }] }
 	}
 
 	const nativeFlowName = getNativeFlowName(content)
@@ -542,7 +960,7 @@ export const getBizNodeForMessage = (message: WAMessageContent | null | undefine
 				{
 					tag: 'interactive',
 					attrs: { type: 'native_flow', v: '1' },
-					content: [{ tag: 'native_flow', attrs: { name: nativeFlowName } }]
+					content: [{ tag: 'native_flow', attrs: { v: '9', name: nativeFlowName } }]
 				}
 			]
 		}

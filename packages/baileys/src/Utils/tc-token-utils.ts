@@ -18,19 +18,20 @@ import type { ILogger } from './logger'
 // Same phone-number pattern as WABinary's isJidBot, applied against the user
 // part so the check is invariant to @c.us ↔ @s.whatsapp.net normalization.
 const BOT_PHONE_REGEX = /^1313555\d{4}$|^131655500\d{2}$/
+const AI_HUB_LID_USER = '165332417282214'
 
 /**
- * Mirrors WA Web's `Wid.isRegularUser()` (user ∧ ¬PSA ∧ ¬Bot). Used to gate tctoken
- * storage against malformed notifications — WA Web filters server-side but we
- * defend here for parity with `WAWebSetTcTokenChatAction.handleIncomingTcToken`.
+ * Mirrors WA Web's `Wid.isRegularUser()` (user ∧ ¬PSA ∧ ¬Bot ∧ ¬AiHub).
  * Works for both pre- and post-normalized JIDs (`@c.us` vs `@s.whatsapp.net`).
  */
-function isRegularUser(jid: string | undefined): boolean {
-	const user = jidDecode(jid)?.user
+export function isRegularUser(jid: string | undefined): boolean {
+	const decoded = jidDecode(jid)
+	const user = decoded?.user
 	if (!jid || !user) return false
 	if (user === '0') return false // PSA
 	if (BOT_PHONE_REGEX.test(user)) return false // Bot by phone pattern
 	if (isJidMetaAI(jid)) return false // MetaAI (@bot server)
+	if (user === AI_HUB_LID_USER && decoded.server === 'lid') return false // AiHub (WAWebWid.isAiHub)
 	return !!(isPnUser(jid) || isLidUser(jid) || isHostedPnUser(jid) || isHostedLidUser(jid) || jid.endsWith('@c.us'))
 }
 
@@ -282,10 +283,16 @@ type TcTokenIssuanceSocket = TcTokenSocket & {
 const inFlightIssuances = new WeakMap<SignalKeyStoreWithTransaction, Set<string>>()
 
 /** Read the unexpired trusted-contact token for a peer in its storage namespace. */
-export async function readTcToken(sock: TcTokenSocket, jid: string, logger?: ILogger): Promise<Uint8Array | undefined> {
+export async function readTcToken(
+	sock: TcTokenSocket,
+	jid: string,
+	logger?: ILogger,
+	/** `useUSync: false` only uses the LIDs already known, instead of asking WhatsApp for a missing one */
+	options?: { useUSync?: boolean }
+): Promise<Uint8Array | undefined> {
 	try {
 		const { lidMapping } = sock.signalRepository
-		const storageJid = await resolveTcTokenJid(jidNormalizedUser(jid), lidMapping.getLIDForPN.bind(lidMapping))
+		const storageJid = await resolveTcTokenJid(jidNormalizedUser(jid), pn => lidMapping.getLIDForPN(pn, options))
 		const { [storageJid]: entry } = await sock.authState.keys.get('tctoken', [storageJid])
 		if (entry?.token?.length && !isTcTokenExpired(entry.timestamp)) {
 			return entry.token

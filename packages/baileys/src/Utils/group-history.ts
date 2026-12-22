@@ -1,12 +1,16 @@
 import { Boom } from '@hapi/boom'
-import { createHash, createHmac } from 'crypto'
+import { createHash, createHmac, randomBytes } from 'crypto'
 import { proto } from 'protococktail'
 import { deflateSync, inflateSync } from 'zlib'
 import type { PollAddOptionMessage, WAMessage, WAMessageKey } from '../Types'
+import { messageAssociationTypes } from '../Types/MessageAssociation'
 import type { BinaryNode } from '../WABinary'
 import { areJidsSameUser, isJidGroup, jidNormalizedUser } from '../WABinary'
+import { isViewOnceContent } from './future-proof-message'
 import { toNumber } from './generics'
 import { isGroupStatusMessage } from './group-status'
+import { SECRET_ENC_TYPE } from './message-addon'
+import { messageSecretCrypto } from './message-secret-crypto'
 import { getEphemeralExpiration } from './message-secret-store'
 import { normalizeMessageContent } from './messages'
 import { downloadContentFromMessage, type MediaDownloadOptions } from './messages-media'
@@ -95,6 +99,76 @@ export const encodePollAddOptionMessage = ({ pollCreationMessageKey, addOption, 
 	}
 
 	return Buffer.concat(parts)
+}
+
+/**
+ * Build the encrypted add-option addon for an existing poll. The plaintext is a
+ * `Message` carrying `pollAddOptionMessage` (field 121),
+ * encrypted under the poll's message secret like WA Web `WAWebAddonEncryption`.
+ */
+export const buildPollAddOptionMessage = (
+	key: WAMessageKey,
+	optionName: string,
+	messageSecret: Uint8Array,
+	originalSender: string,
+	addonSender: string
+): proto.IMessage => {
+	if (!key.id) {
+		throw new Boom('Poll add-option requires the poll message ID', { statusCode: 400 })
+	}
+
+	if (!optionName) {
+		throw new Boom('Poll add-option requires an option name', { statusCode: 400 })
+	}
+
+	const plaintext = bytesField(
+		POLL_ADD_OPTION_MESSAGE_FIELD,
+		encodePollAddOptionMessage({ pollCreationMessageKey: key, addOption: { optionName } })
+	)
+	const encIv = randomBytes(12)
+	const encPayload = messageSecretCrypto.encryptAddon(
+		plaintext,
+		messageSecret,
+		encIv,
+		key.id,
+		{ originalSender: jidNormalizedUser(originalSender), addonSender: jidNormalizedUser(addonSender) },
+		'Poll Add Option'
+	)
+	return {
+		secretEncryptedMessage: {
+			targetMessageKey: key,
+			secretEncType: SECRET_ENC_TYPE.POLL_ADD_OPTION as proto.Message.SecretEncryptedMessage.SecretEncType,
+			encPayload,
+			encIv
+		},
+		messageContextInfo: {
+			messageSecret: randomBytes(32),
+			messageAssociation: {
+				associationType: messageAssociationTypes.POLL_ADD_OPTION as proto.MessageAssociation.AssociationType,
+				parentMessageKey: key
+			}
+		}
+	}
+}
+
+/**
+ * The `<meta>` node an add-option stanza carries next to its `<enc>` children.
+ * Derived from the message itself so a transport retry resending the stored
+ * message is marked the same way as the first send.
+ */
+export const getPollAddOptionMetaNode = (message: proto.IMessage | null | undefined): BinaryNode | undefined => {
+	const content = normalizeMessageContent(message)
+	if (Number(content?.secretEncryptedMessage?.secretEncType) !== SECRET_ENC_TYPE.POLL_ADD_OPTION) {
+		return undefined
+	}
+
+	return {
+		tag: 'meta',
+		attrs: {
+			message_association_type: 'poll_add_option',
+			polltype: 'add_option'
+		}
+	}
 }
 
 export const decodePollAddOptionMessage = (bytes: Uint8Array): PollAddOptionMessage => {
@@ -297,20 +371,6 @@ export const isExpiredDisappearingMessage = (
  * vcard, location, document, multi_vcard, revoked, sticker, groups_v4_invite, poll creation,
  * poll update, event creation, event response and album.
  */
-/** whether the message is view-once media, looking through ephemeral and other future-proof wrappers */
-const isViewOnceContent = (message: proto.IMessage | null | undefined): boolean => {
-	if (!message) return false
-	if (message.viewOnceMessage || message.viewOnceMessageV2 || message.viewOnceMessageV2Extension) return true
-	const inner =
-		message.ephemeralMessage?.message ||
-		message.documentWithCaptionMessage?.message ||
-		message.editedMessage?.message ||
-		message.deviceSentMessage?.message
-	if (inner && isViewOnceContent(inner)) return true
-	const content = normalizeMessageContent(message)
-	return !!(content?.imageMessage?.viewOnce || content?.videoMessage?.viewOnce || content?.audioMessage?.viewOnce)
-}
-
 export const isGroupHistoryShareableMessage = (
 	msg: Pick<WAMessage, 'message' | 'messageStubType'> & Partial<Pick<WAMessage, 'isGroupStatus' | 'statusKind'>>
 ) => {

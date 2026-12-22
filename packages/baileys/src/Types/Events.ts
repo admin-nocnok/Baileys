@@ -5,6 +5,7 @@ import type { BusinessAgentUpdate, ChatAssignmentUpdate } from './BusinessAgent'
 import type { WACallEvent } from './Call'
 import type { Chat, ChatUpdate, PresenceData } from './Chat'
 import type { Contact } from './Contact'
+import type { SharableEventNotification } from './EventNotification'
 import type {
 	GroupMetadata,
 	GroupParticipant,
@@ -130,9 +131,21 @@ export type BaileysEventMap = BusinessEventMap & {
 	'newsletter-settings.update': { id: string; update: any }
 
 	'message-capping.update': NewChatMessageCapInfo
+	/** Server notifications for sharable events (invite, update, RSVP, reminder, delete, invite removal) */
+	'event.notification': SharableEventNotification
 
 	/** Settings and actions sync events */
 	'chats.lock': { id: string; locked: boolean }
+	/** the settings of the locked chats folder. The secret code itself is not included */
+	'chats.lock-settings': { hideLockedChats: boolean; hasSecretCode: boolean }
+	/** a chat was cleared: its messages up to the end of `messageRange` are gone, except starred ones if `keepStarred` */
+	'chats.clear': {
+		id: string
+		keepStarred: boolean
+		messageRange: proto.SyncActionValue.ISyncActionMessageRange
+	}
+	/** the full list of favorite chats, in order */
+	'favorites.update': { ids: string[] }
 	'settings.update':
 		| { setting: 'unarchiveChats'; value: boolean }
 		| { setting: 'locale'; value: string }
@@ -155,6 +168,7 @@ export type BufferedEventData = {
 		chats: { [jid: string]: Chat }
 		contacts: { [jid: string]: Contact }
 		messages: { [uqId: string]: WAMessage }
+		lidPnMappings?: Map<string, LIDMapping>
 		empty: boolean
 		isLatest: boolean
 		progress?: number | null
@@ -187,9 +201,12 @@ export interface BaileysEventEmitter<EventMap = BaileysEventMap> {
 
 /**
  * Events that helpers taking an emitter can rely on. Code written for an earlier release
- * may pass an emitter typed without the business events.
+ * may pass an emitter typed without events added in later minor releases.
  */
-export type CoreEventMap = Omit<BaileysEventMap, keyof BusinessEventMap>
+export type CoreEventMap = Omit<
+	BaileysEventMap,
+	keyof BusinessEventMap | 'event.notification' | 'chats.lock-settings' | 'chats.clear' | 'favorites.update'
+>
 
 /** The part of an emitter that helpers which only send events need */
 export type CoreEventSink = Pick<BaileysEventEmitter<CoreEventMap>, 'emit'>

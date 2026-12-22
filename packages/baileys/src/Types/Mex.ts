@@ -49,12 +49,18 @@ export enum QueryIds {
 	CATALOG = '29516483177936279',
 	/** WAWebQueryProductCollectionsQuery */
 	CATALOG_COLLECTIONS = '29398139243143451',
+	/** WAWebBizCatalogManagementFetchCatalogQuery, sent to Facebook's GraphQL API */
+	CATALOG_FETCH_OWN = '9957894520961099',
+	/** WAWebBizCatalogManagementFetchCollectionsQuery, sent to Facebook's GraphQL API */
+	CATALOG_COLLECTIONS_FETCH_OWN = '9687699931342731',
 	/** WAWebBizCatalogManagementAddProductMutation, sent to Facebook's GraphQL API */
 	CATALOG_ADD_PRODUCT = '24249359867999500',
 	/** WAWebBizCatalogManagementEditProductMutation, sent to Facebook's GraphQL API */
 	CATALOG_EDIT_PRODUCT = '9889773371084956',
 	/** WAWebBizCatalogManagementDeleteProductMutation, sent to Facebook's GraphQL API */
-	CATALOG_DELETE_PRODUCT = '9376108569185474'
+	CATALOG_DELETE_PRODUCT = '9376108569185474',
+	/** WAWebBizQueryOrderJobQuery, sent to WhatsApp's catalog GraphQL API */
+	ORDER_GET = '40795156080097952'
 }
 export type NewsletterUpdate = {
 	name?: string
@@ -104,6 +110,10 @@ export interface NewsletterMetadata {
 	state?: {
 		type: string
 	}
+	/**
+	 * WhatsApp's raw reply. `name` and `description` arrive as `{ id, text, update_time }` and
+	 * `creation_time` as a string, so read the top-level fields instead.
+	 */
 	thread_metadata?: {
 		creation_time?: number
 		name?: string
