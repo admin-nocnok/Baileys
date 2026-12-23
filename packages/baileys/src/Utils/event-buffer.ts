@@ -98,29 +98,30 @@ const SINGLE_EVENTS = new Set<BaileysEvent>(['agent.update', 'chat-assignment.up
 const BUFFERABLE_EVENT_SET = new Set<BaileysEvent>(BUFFERABLE_EVENT)
 
 type BaileysBufferableEventEmitter = BaileysEventEmitter & {
-	/** Use to process events in a batch */
+	/** Calls your handler with all events that happened together, in one object. */
 	process(handler: (events: BaileysEventData) => void | Promise<void>): () => void
-	/**
-	 * starts buffering events, call flush() to release them
-	 * */
+	/** Holds events back until `flush()` is called. */
 	buffer(): void
-	/** buffers all events till the promise completes */
+	/** Wraps a function so its events are sent together when it is done. */
 	// eslint-disable-next-line @typescript-eslint/no-explicit-any
 	createBufferedFunction<A extends any[], T>(work: (...args: A) => Promise<T>): (...args: A) => Promise<T>
 	/**
-	 * flushes all buffered events
-	 * @returns returns true if the flush actually happened, otherwise false
+	 * Sends the events that were held back.
+	 *
+	 * @returns `true` if the buffer was on, even when it held no events
 	 */
 	flush(): boolean
-	/** is there an ongoing buffer */
+	/** Whether events are being held back. */
 	isBuffering(): boolean
-	/** destroy the event buffer, clearing all resources */
+	/** Drops the events that are waiting and frees the memory. */
 	destroy(): void
 }
 
 /**
- * The event buffer logically consolidates different events into a single event
- * making the data processing more efficient.
+ * Makes an event emitter that can hold back events and merge them, so your app gets fewer, larger ones.
+ *
+ * @param logger - gets debug messages
+ * @returns the event emitter
  */
 export const makeEventBuffer = (logger: ILogger): BaileysBufferableEventEmitter => {
 	const ev = new EventEmitter()
@@ -216,7 +217,7 @@ export const makeEventBuffer = (logger: ILogger): BaileysBufferableEventEmitter 
 
 		const consolidatedData = consolidateEvents(data, pendingPollAddOptions)
 
-		// M6 fix: swap `data` to the new (empty) buffer BEFORE invoking the
+		// Swap `data` to the new (empty) buffer BEFORE invoking the
 		// synchronous `ev.emit`. EventEmitter listeners run synchronously
 		// inside `emit`; if a listener re-enters `buffer() + emit(...)`, the
 		// re-entrant event must land in the NEW buffer instead of the
