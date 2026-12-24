@@ -4,6 +4,7 @@ import type { AuthenticationCreds, LIDMapping } from './Auth'
 import type { BusinessAgentUpdate, ChatAssignmentUpdate } from './BusinessAgent'
 import type { WACallEvent } from './Call'
 import type { Chat, ChatUpdate, PresenceData } from './Chat'
+import type { ChatThemeChange } from './ChatTheme'
 import type { Contact } from './Contact'
 import type { SharableEventNotification } from './EventNotification'
 import type {
@@ -217,9 +218,15 @@ export type BaileysEventMap = BusinessEventMap & {
 		/** The new tag; an empty string when the member removed their tag. */
 		label: string
 
+		/** Whether the member turned on the "Admin" badge next to their name. Only counts while they are an admin. */
+		showAdminBadge?: boolean
+
 		/** When they changed it, in Unix seconds. */
 		messageTimestamp?: number
 	}
+
+	/** Someone set or removed the shared theme of a chat. */
+	'chat-theme.update': ChatThemeChange
 
 	/** The full list of people you blocked. */
 	'blocklist.set': {

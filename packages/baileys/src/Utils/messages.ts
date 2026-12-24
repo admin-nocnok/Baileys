@@ -32,6 +32,7 @@ import type {
 } from '../Types'
 import { WAMessageStatus, WAProto } from '../Types'
 import { isJidGroup, isJidNewsletter, isJidStatusBroadcast, jidNormalizedUser } from '../WABinary'
+import { prepareChatThemeMessage } from './chat-theme'
 import { sha256 } from './crypto'
 import { getFutureProofMessage } from './future-proof-message'
 import { generateMessageIDV2, getKeyAuthor, toNumber, unixTimestampSeconds } from './generics'
@@ -61,6 +62,7 @@ import {
 } from './messages-media'
 import { registerNewsletterMediaHandle } from './newsletter-media'
 import { shouldIncludeReportingToken } from './reporting-utils'
+import { getStatusAudienceMetadata } from './status-audience'
 import { prepareStickerPackMessage } from './sticker-pack'
 import { canCarryStickerSound, readStickerSound, wrapSoundSticker } from './sticker-sound'
 
@@ -972,6 +974,8 @@ export const generateWAMessageContent = async (
 				}
 			}
 		}
+	} else if (hasNonNullishProperty(message, 'chatTheme')) {
+		m.protocolMessage = await prepareChatThemeMessage(message.chatTheme, options)
 	} else if (hasNonNullishProperty(message, 'stickerPack')) {
 		m.stickerPackMessage = await prepareStickerPackMessage(message.stickerPack, options)
 	} else if (hasNonNullishProperty(message, 'sticker') && message.sound) {
@@ -1096,6 +1100,12 @@ export const generateWAMessageFromContent = (
 		options.timestamp = new Date()
 	}
 
+	const statusAudience = isJidStatusBroadcast(jid) ? options.statusAudience : undefined
+	if (statusAudience) {
+		// work on a copy, so the list's name can't leak if the caller sends the same content elsewhere
+		message = WAProto.Message.decode(WAProto.Message.encode(message).finish())
+	}
+
 	const innerMessage = normalizeMessageContent(message)!
 	const timestamp = unixTimestampSeconds(options.timestamp)
 	const { quoted, userJid } = options
@@ -1110,9 +1120,9 @@ export const generateWAMessageFromContent = (
 	const rawEphemeral = options?.ephemeralExpiration !== undefined ? Number(options.ephemeralExpiration) : 0
 	const ephemeralExpiration = Number.isFinite(rawEphemeral) && rawEphemeral > 0 ? rawEphemeral : 0
 
-	// plain text has nowhere to carry contextInfo (quote or disappearing timer), so send it as extended text
+	// plain text has nowhere to carry contextInfo (quote, timer or audience), so send it as extended text
 	if (
-		((quoted && canQuote) || (ephemeralExpiration > 0 && !isNewsletter)) &&
+		((quoted && canQuote) || (ephemeralExpiration > 0 && !isNewsletter) || statusAudience) &&
 		typeof innerMessage.conversation === 'string'
 	) {
 		innerMessage.extendedTextMessage = { text: innerMessage.conversation }
@@ -1196,6 +1206,17 @@ export const generateWAMessageFromContent = (
 				...((targetPayload as { contextInfo?: proto.IContextInfo | null }).contextInfo || {}),
 				expiration: ephemeralExpiration
 				//ephemeralSettingTimestamp: options.ephemeralOptions.eph_setting_ts?.toString()
+			}
+		}
+	}
+
+	if (statusAudience && key !== 'protocolMessage' && key !== 'reactionMessage') {
+		const targetPayload = key ? innerMessage[key] : undefined
+		if (targetPayload && typeof targetPayload === 'object') {
+			const target = targetPayload as { contextInfo?: proto.IContextInfo | null }
+			target.contextInfo = {
+				...target.contextInfo,
+				statusAudienceMetadata: getStatusAudienceMetadata(statusAudience)
 			}
 		}
 	}

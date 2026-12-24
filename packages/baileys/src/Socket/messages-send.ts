@@ -16,6 +16,7 @@ import type {
 	AuthenticationCreds,
 	CacheStore,
 	GroupParticipant,
+	MemberLabelOptions,
 	MessageGenerationOptions,
 	MessageReceiptType,
 	MessageRelayOptions,
@@ -318,6 +319,8 @@ const getEncMediaType = (message: proto.IMessage | null | undefined, depth = 0):
 	if (message.messageHistoryBundle) return 'group_history'
 	if (message.musicMessage) return 'music'
 	if (message.albumMessage) return 'collection'
+	// Android drops a chat theme whose stanza is not type="media" mediatype="chat_theme". WA Web cannot send one.
+	if (message.protocolMessage?.type === proto.Message.ProtocolMessage.Type.CHAT_THEME_SETTING) return 'chat_theme'
 
 	const container = message.questionMessage || message.questionReplyMessage || message.newsletterAdminProfileMessage
 	return container ? getEncMediaType(container.message, depth + 1) : undefined
@@ -879,7 +882,7 @@ export const makeMessagesSocket = (
 	/**
 	 * Update Member Label
 	 */
-	const updateMemberLabel = (jid: string, memberLabel: string) => {
+	const updateMemberLabel = (jid: string, memberLabel: string, { showAdminBadge }: MemberLabelOptions = {}) => {
 		return relayMessage(
 			jid,
 			{
@@ -887,7 +890,9 @@ export const makeMessagesSocket = (
 					type: proto.Message.ProtocolMessage.Type.GROUP_MEMBER_LABEL_CHANGE,
 					memberLabel: {
 						label: memberLabel?.slice(0, 30),
-						labelTimestamp: unixTimestampSeconds()
+						labelTimestamp: unixTimestampSeconds(),
+						// the phone app leaves it out when off, and reads a missing value as off
+						showAdminBadge: showAdminBadge || undefined
 					}
 				}
 			},
@@ -3327,6 +3332,10 @@ export const makeMessagesSocket = (
 			options: MiscMessageGenerationOptions = {}
 		): Promise<WAMessage | undefined> => {
 			const userJid = authState.creds.me!.id
+			if (options.statusAudience && !isJidStatusBroadcast(jid)) {
+				throw new Boom('statusAudience can only be used with a status@broadcast status', { statusCode: 400 })
+			}
+
 			if (
 				typeof content === 'object' &&
 				'disappearingMessagesInChat' in content &&
@@ -3372,6 +3381,8 @@ export const makeMessagesSocket = (
 					}
 				}
 
+				// edits, deletes and reactions don't carry the list
+				const statusAudience = isDeleteMsg || isEditMsg || 'react' in content ? undefined : options.statusAudience
 				const association = 'association' in content ? content.association : undefined
 				const albumParentKey = 'albumParentKey' in content ? content.albumParentKey : undefined
 				if (association && albumParentKey) {
@@ -3518,7 +3529,8 @@ export const makeMessagesSocket = (
 					mediaCache: config.mediaCache,
 					options: config.options,
 					messageId: generateMessageIDV2(sock.user?.id),
-					...options
+					...options,
+					statusAudience
 				}
 				// Album children have always been sent without waiting for the album's acknowledgement.
 				if (
@@ -3597,18 +3609,21 @@ export const makeMessagesSocket = (
 					additionalNodes.push(bizNode)
 				}
 
-				if (statusMentions.length) {
-					// WASmaxStatusPublishPostBroadcastStatusRPC: <meta><mentioned_users><to jid/>...</mentioned_users></meta>
+				if (statusMentions.length || statusAudience) {
+					// WASmaxStatusPublishPostBroadcastStatusRPC:
+					// <meta status_setting><mentioned_users><to jid/>...</mentioned_users></meta>
 					additionalNodes.push({
 						tag: 'meta',
-						attrs: {},
-						content: [
-							{
-								tag: 'mentioned_users',
-								attrs: {},
-								content: statusMentions.map(target => ({ tag: 'to', attrs: { jid: target } }))
-							}
-						]
+						attrs: statusAudience ? { status_setting: 'customlist' } : {},
+						content: statusMentions.length
+							? [
+									{
+										tag: 'mentioned_users',
+										attrs: {},
+										content: statusMentions.map(target => ({ tag: 'to', attrs: { jid: target } }))
+									}
+								]
+							: undefined
 					})
 				}
 
