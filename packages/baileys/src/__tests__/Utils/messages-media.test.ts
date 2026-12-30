@@ -10,7 +10,7 @@ import { Readable } from 'stream'
 import { fileURLToPath } from 'url'
 import type { MediaConnInfo, SocketConfig } from '../../Types'
 import type { ILogger } from '../../Utils/logger'
-import { alignScanLengthsToAesBlocks } from '../../Utils/media-sidecar'
+import { alignScanLengthsToAesBlocks, createStreamingSidecar } from '../../Utils/media-sidecar'
 import {
 	encryptedStream,
 	getMediaKeys,
@@ -756,17 +756,45 @@ describe.each([
 		const { createConnection } = agent
 		agent.createConnection = () => net.connect((server.address() as net.AddressInfo).port, '127.0.0.1')
 
+		const OriginalHeaders = globalThis.Headers
+		const constructed = jest.fn()
+		globalThis.Headers = class extends OriginalHeaders {
+			constructor(init?: HeadersInit) {
+				super(init)
+				constructed()
+			}
+		}
+
 		try {
 			await expect(upload()).resolves.toMatchObject({ directPath: '/media' })
+			if (!bunVersion) expect(constructed).not.toHaveBeenCalled()
 			expect(received).toHaveLength(1)
+			expect(received[0]!.headers['content-type']).toBe('application/octet-stream')
+			expect(received[0]!.headers.origin).toBe('https://web.whatsapp.com')
 			expect(received[0]!.body).toBe(content)
 			expect(received[0]!.headers['content-length']).toBe(content.length.toString())
 			expect(received[0]!.headers['transfer-encoding']).toBeUndefined()
 		} finally {
+			globalThis.Headers = OriginalHeaders
 			agent.createConnection = createConnection
 			server.closeAllConnections()
 			await new Promise(resolve => server.close(resolve))
 		}
+	})
+
+	it('keeps supplied headers in the same order as Headers when passing them to a dispatcher', async () => {
+		const names: string[] = []
+		const dispatcher = {
+			dispatch: () => true,
+			request: async ({ headers, body }: { headers: Record<string, string>; body: Readable }) => {
+				names.push(...Object.keys(headers))
+				await toBuffer(body)
+				return { statusCode: 200, headers: {}, body: Readable.from([Buffer.from('{"direct_path":"/media"}')]) }
+			}
+		}
+
+		await upload(dispatcher, { headers: { 'X-Trace': 'id' } })
+		expect(names).toEqual(['content-type', 'origin', 'x-trace', 'Content-Length'])
 	})
 
 	it('sends the file through an undici dispatcher, also after a redirect', async () => {
@@ -780,6 +808,8 @@ describe.each([
 				body: Readable
 				headersTimeout?: number
 			}) => {
+				expect(options.headers['content-length']).toBeUndefined()
+				expect(options.headers.origin).toBe('https://web.whatsapp.com')
 				requests.push({
 					url: options.origin + options.path,
 					authorization: options.headers.authorization,
@@ -793,7 +823,7 @@ describe.each([
 			}
 		}
 
-		const headers = { authorization: 'secret' }
+		const headers = { authorization: 'secret', 'Content-Length': '1', Origin: 'https://other.example.com' }
 		await expect(upload(dispatcher, { headers })).resolves.toMatchObject({ directPath: '/media' })
 		const file = { length: content.length.toString(), body: content, idleTimeout: 60_000 }
 		expect(requests).toEqual([
@@ -810,7 +840,105 @@ describe.each([
 	}
 })
 
+/** the sidecar as a player checks it: a MAC for each 64 KiB, which also covers the next 16 bytes */
+const sidecarOf = (macKey: Uint8Array, iv: Uint8Array, encrypted: Buffer) => {
+	const data = Buffer.concat([iv, encrypted])
+	const entries: Buffer[] = []
+	for (let start = 0; start + 16 < data.length; start += 65536) {
+		const part = data.subarray(start, start + 65536 + 16)
+		entries.push(Crypto.createHmac('sha256', macKey).update(part).digest().subarray(0, 10))
+	}
+
+	return Buffer.concat(entries)
+}
+
+describe('createStreamingSidecar', () => {
+	const macKey = Crypto.randomBytes(32)
+	const iv = Crypto.randomBytes(16)
+
+	it.each([16, 65520, 65536, 65552, 131072, 300_000])('is the same however %i bytes are split', length => {
+		const encrypted = Crypto.randomBytes(length)
+		const expected = sidecarOf(macKey, iv, encrypted)
+		for (const size of [7, 16, 4096, 65535, 65536, 65552, length]) {
+			const sidecar = createStreamingSidecar(macKey, iv)
+			for (let i = 0; i < length; i += size) sidecar.update(encrypted.subarray(i, i + size))
+			expect(sidecar.finalize()).toEqual(expected)
+		}
+	})
+})
+
 describe('encryptedStream', () => {
+	it('gives other work a turn between the slices of a large Buffer', async () => {
+		let time = 0
+		const now = jest.spyOn(performance, 'now').mockImplementation(() => (time += 5))
+		const turns = jest.spyOn(globalThis, 'setImmediate')
+		try {
+			const { encFilePath } = await encryptedStream(Buffer.alloc(3 * 1024 * 1024), 'document')
+			await fs.promises.unlink(encFilePath)
+			expect(turns).toHaveBeenCalledTimes(2)
+		} finally {
+			now.mockRestore()
+			turns.mockRestore()
+		}
+	})
+
+	it('sends a large Buffer as it was, even if the app uses it again before the end', async () => {
+		const media = Crypto.randomBytes(4 * 1024 * 1024)
+		const sent = Buffer.from(media)
+		let time = 0
+		const now = jest.spyOn(performance, 'now').mockImplementation(() => (time += 5))
+		const { setImmediate } = globalThis
+		const turns = jest.spyOn(globalThis, 'setImmediate').mockImplementation(((next: () => void) => {
+			media.fill(0)
+			return setImmediate(next)
+		}) as typeof setImmediate)
+		try {
+			const { encFilePath, fileSha256 } = await encryptedStream(media, 'document')
+			await fs.promises.unlink(encFilePath)
+			expect(turns).toHaveBeenCalled()
+			expect(fileSha256).toEqual(Crypto.createHash('sha256').update(sent).digest())
+		} finally {
+			now.mockRestore()
+			turns.mockRestore()
+		}
+	})
+
+	it('encrypts a large Buffer in slices', async () => {
+		const media = Crypto.randomBytes(12 * 1024 * 1024 + 5)
+		const cipher = Crypto.createCipheriv('aes-256-cbc', Buffer.alloc(32), Buffer.alloc(16))
+		const update = jest.spyOn(Object.getPrototypeOf(cipher) as Crypto.Cipher, 'update')
+		let sizes: number[]
+		let result: Awaited<ReturnType<typeof encryptedStream>>
+		try {
+			result = await encryptedStream(media, 'video', { saveOriginalFileIfRequired: true })
+			sizes = update.mock.calls.map(([data]) => (data as unknown as Buffer).length)
+		} finally {
+			update.mockRestore()
+		}
+
+		try {
+			expect(Math.max(...sizes)).toBeLessThanOrEqual(1024 * 1024)
+			expect(sizes.reduce((sum, size) => sum + size, 0)).toBe(media.length)
+
+			const { cipherKey, iv, macKey } = await getMediaKeys(result.mediaKey, 'video')
+			const file = await fs.promises.readFile(result.encFilePath)
+			const encrypted = file.subarray(0, -10)
+			const decipher = Crypto.createDecipheriv('aes-256-cbc', cipherKey, iv)
+			expect(Buffer.concat([decipher.update(encrypted), decipher.final()]).equals(media)).toBe(true)
+			expect(await fs.promises.readFile(result.originalFilePath!).then(original => original.equals(media))).toBe(true)
+			expect(result.fileLength).toBe(media.length)
+			expect(result.fileSha256).toEqual(Crypto.createHash('sha256').update(media).digest())
+			expect(result.fileEncSha256).toEqual(Crypto.createHash('sha256').update(file).digest())
+			expect(file.subarray(-10)).toEqual(
+				Crypto.createHmac('sha256', macKey!).update(iv).update(encrypted).digest().subarray(0, 10)
+			)
+			expect(Buffer.from(result.streamingSidecar!)).toEqual(sidecarOf(macKey!, iv, file))
+		} finally {
+			await fs.promises.unlink(result.encFilePath)
+			await fs.promises.unlink(result.originalFilePath!)
+		}
+	})
+
 	const cleanupFiles = async (files: (string | undefined)[]) => {
 		for (const file of files) {
 			if (file) {
